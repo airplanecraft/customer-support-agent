@@ -80,7 +80,7 @@
 | 个人账户查询 | "我的套餐什么时候续期？""这个月的款收到了吗？" | Agent 调用工具（只读） |
 | 服务工单 | "我的工单进度如何？""需要哪些文件？" | Agent 调用工具；提交需要人工审批 |
 | 业务办理 | 修改地址或登记资料；解约 | AI 准备草稿或申请；**由人审批或完成** |
-| 订单与退货 | "我的订单到哪了？""我去年三月买了什么？""再下一单一样的""这个坏了要退款" | 只读工具；下单需要**客户明确确认**；退款由规则引擎决定（自动批准受开关控制）或由人审批 |
+| 订单与售后 | "我的订单到哪了？""我去年三月买了什么？""再下一单一样的""这个坏了要退款""想换大一号""吸尘器开不了机，要报修" | 只读工具；下单、退货、换货和报修需要**客户明确确认**；退款和退换货由规则引擎决定（自动批准受开关控制）或由人审批 |
 
 **约束与非功能需求**
 
@@ -243,8 +243,21 @@
 | `account_agent` | Qwen3-8B | `get_accounts`, `get_account_detail`, `get_billing_history` | `billing_explain` | 已核验 |
 | `case_agent` | Qwen3-32B | `get_case_status`, `list_required_documents` | `case_guide`, `document_checklist` | 已核验 |
 | `service_agent` | Qwen3-32B | `create_change_draft`（**仅草稿**） | `profile_change`, `address_change`, `cancellation` | 已核验 + step-up |
-| `order_agent` | Qwen3-32B | `list_orders`, `search_order_history`, `get_order`, `get_spend_summary`, `track_shipment`, `quote_order`, `place_order`, `get_payment_status`, `preview_cancel`, `cancel_order`, `check_refund_eligibility`, `request_refund`, `get_refund_status`, `search_policy` | `order_lookup`, `refund_request` | 已核验；写操作需要明确确认 |
-| `aftersales_agent` | Qwen3-32B | `check_return_eligibility`, `list_exchange_options`, `prepare_return`, `submit_return`, `get_return_status`, `check_warranty`, `list_service_slots`, `prepare_repair`, `submit_repair`, `get_repair_status`, `prepare_quote_decision`, `submit_quote_decision`, `search_policy` | `returns_guide`, `return_exchange`, `repair_request` | 已核验；写操作需要明确确认 |
+| `order_agent` | Qwen3-32B | `list_orders`, `search_order_history`, `get_order`, `get_spend_summary`, `track_shipment`, `quote_order`, `place_order`, `get_payment_status`, `preview_cancel`, `cancel_order`, `search_policy` | `order_lookup`（共享） | 已核验；写操作需要明确确认 |
+| `aftersales_agent` | Qwen3-32B | `search_order_history`, `get_order`, `check_refund_eligibility`, `request_refund`, `get_refund_status`, `check_return_eligibility`, `list_exchange_options`, `prepare_return`, `submit_return`, `get_return_status`, `check_warranty`, `list_service_slots`, `prepare_repair`, `submit_repair`, `get_repair_status`, `prepare_quote_decision`, `submit_quote_decision`, `search_policy` | `order_lookup`（共享）, `returns_guide`, `refund_request`, `return_request`, `repair_request` | 已核验；写操作需要明确确认 |
+
+**`order_agent` 和 `aftersales_agent` 的分工。** 按订单所处的阶段划分，不按商品或金额：
+
+| | `order_agent` | `aftersales_agent` |
+|---|---|---|
+| 阶段 | 购买和履约：查单、下单、支付、取消未发货订单、查物流 | 发货之后出了问题：退款、退货、换货、维修 |
+| 写操作 | `place_order`、`cancel_order` | `request_refund`、`submit_return`、`submit_repair`、`submit_quote_decision` |
+| 不能做 | 退款、退货、换货、报修 | 下单、取消订单 |
+
+- **路由看意图枚举，不让模型猜。** 退款、退货、换货、报修这几类意图一律去 `aftersales_agent`；客户只说"我要退"时也去那里，要不要寄回由规则引擎决定（[第 4.6 节](#46-tool-与-api-契约)）。
+- **取消未发货订单留在 `order_agent`。** 已付的钱由订单系统随取消原路退回，不走 `request_refund`。
+- **换 worker 时客户不用重说。** 已定位的订单写在 state 的 `entities` 里（[第 10 节](#10-会话任务与恢复)），`aftersales_agent` 直接用；它自己也能用共享的 `order_lookup` 找订单。
+- **权限随分工收窄。** `order_agent` 看不到任何退款工具，`aftersales_agent` 看不到下单和取消工具，由工具白名单强制执行。
 
 ### 4.3 配置写在代码里，不写在 prompt 里
 
@@ -275,15 +288,15 @@ skills/
     address_change/SKILL.md
     cancellation/SKILL.md
       references/disclosures.md
-  order_agent/
-    order_lookup/SKILL.md
-    refund_request/SKILL.md
+  order_agent/                   # 只用共享的 order_lookup
   aftersales_agent/
     returns_guide/SKILL.md
-    return_exchange/SKILL.md
+    refund_request/SKILL.md
+    return_request/SKILL.md
     repair_request/SKILL.md
       references/safety_symptoms.yaml
   _shared/
+    order_lookup/SKILL.md        # order_agent、aftersales_agent
     vulnerable_customer/SKILL.md
 ```
 
@@ -299,11 +312,11 @@ Skill 属于 **行业包**：换一个行业时替换这些文件夹，核心不
 | `service_agent` | `profile_change` | 联系方式变更做成草稿，提交前复述确认 | **路由器** |
 | | `address_change` | 地址变更做成草稿，地址证明的要求 | **路由器** |
 | | `cancellation` | 引用条款解释后果（失去的权益、费用、冷静期），建取消请求任务，转人工。**不做挽留**（BND-SCP-07） | **路由器** |
-| `order_agent` | `order_lookup` | 根据模糊描述（日期、商品、金额）找到正确的订单 | 模型 |
-| | `refund_request` | 准备 → 确认（由渠道确认）→ 执行；超过阈值则生成草稿等待审批 | **路由器** |
 | `aftersales_agent` | `returns_guide` | 按商品类别说明退货和换货的条件与步骤 | 模型 |
-| | `return_exchange` | 退货或换货：查资格 → 选退款还是换货 → 选寄回方式 → 准备 → 确认（由渠道确认）→ 执行；超过阈值或有风险标记则生成草稿等待审批 | **路由器** |
+| | `refund_request` | 退款：查资格 → 不用寄回的，准备 → 确认（由渠道确认）→ 执行；要寄回的转 `return_request`；超过阈值则生成草稿等待审批 | **路由器** |
+| | `return_request` | 退货或换货：查资格 → 选退款还是换货 → 选寄回方式 → 准备 → 确认（由渠道确认）→ 执行；超过阈值或有风险标记则生成草稿等待审批 | **路由器** |
 | | `repair_request` | 报修：先查安全类症状 → 带引用的基础排查 → 查保修 → 建维修单；费用只来自系统报价，由客户经渠道确认 | **路由器** |
+| 共享 | `order_lookup` | 根据模糊描述（日期、商品、金额）找到正确的订单。`order_agent` 和 `aftersales_agent` 共用 | 模型 |
 | 共享 | `vulnerable_customer` | 发现情绪困扰或弱势迹象 → 语气温和、不推销、主动提供人工 | 路由器（情绪或关键词触发） |
 
 **SKILL.md 格式。** Front matter 是启动时由代码校验的元数据；正文是处理流程。
@@ -394,7 +407,7 @@ eval_tags: [cancellation]
 
 这些分级所执行的边界见[附录 A.2](#a2-操作边界)。
 
-**订单工具（通用示例）**
+**订单工具（通用示例）** —— `order_agent`；其中 `search_order_history` 和 `get_order` 也给 `aftersales_agent`
 
 | 工具 | 级别 | 内部 API |
 |---|---|---|
@@ -408,9 +421,6 @@ eval_tags: [cancellation]
 | `get_payment_status(order_id)` | T0 | `GET /orders/{id}/payment` → `pending` / `paid` / `failed` / `expired` |
 | `preview_cancel(order_id)` | T1 准备 | `GET /orders/{id}/cancellation-preview`（仅未发货）→ 摘要 + `confirmation_id` |
 | `cancel_order(confirmation_id)` | T1 执行 | `POST /orders/{id}:cancel` |
-| `check_refund_eligibility(order_id, reason_code)` | T1 准备 | `GET /orders/{id}/refund-eligibility` → 资格、金额、退款方式 + `confirmation_id` |
-| `request_refund(confirmation_id)` | T1 / T2 执行 | `POST /orders/{id}/refund-requests` |
-| `get_refund_status(request_id)` | T0 | `GET /refund-requests/{id}` |
 | `search_policy(query)` | T0 | 对退货和退款条款做 RAG；**不是 API** |
 
 **契约规则**
@@ -448,7 +458,15 @@ AI 负责建单，客户在支付服务商（PSP）的页面或钱包里付款�
 
 用哪家 PSP、哪些支付方式，由区域形态决定（[第 19 节](#区域形态)），并沿用客户 App 现有的 PSP，不为 AI 渠道新接一家。Apple Pay 和 Google Pay 是收银台里的支付方式，不是单独的集成。
 
-**退款**
+**退款** —— `aftersales_agent`，以下三组（退款、退货与换货、维修）都是
+
+| 工具 | 级别 | 内部 API |
+|---|---|---|
+| `check_refund_eligibility(order_id, reason_code)` | T1 准备 | `GET /orders/{id}/refund-eligibility` → 资格、金额、退款方式、`return_required`；不用寄回时带 `confirmation_id` |
+| `request_refund(confirmation_id)` | T1 / T2 执行 | `POST /orders/{id}/refund-requests` |
+| `get_refund_status(request_id)` | T0 | `GET /refund-requests/{id}` |
+
+- **要不要寄回由规则引擎决定，不由模型决定。** `check_refund_eligibility` 返回 `return_required`：`false`（例如未收到货、低于免寄回金额）就直接走退款（C6）；`true` 就不发 `confirmation_id`，改走下面的退货流程（C11），钱在验货后才退。
 - **能否退款由退款规则引擎决定，不由 LLM 决定：** 退款期限、商品状态、金额、历史退款、风险标记。AI 负责带引用地解释退货政策。
 - **钱只退回原支付方式**，这样就堵住了"退到新账户"的攻击。
 - **原因用枚举的 `reason_code`**（损坏、与描述不符……）。客户的原话作为备注保存，从不参与任何判断。
@@ -902,7 +920,8 @@ channel_binding
 
 **退款（C6）。**
 - AI 根据 RAG 带引用地解释退货政策；规则引擎决定能否退款。
-- 资格检查同时准备好这笔退款（`confirmation_id`）；客户通过渠道确认模板摘要；`request_refund` 只接收这个 ID。
+- 由 `aftersales_agent` 处理。规则引擎判定不用寄回时，资格检查同时准备好这笔退款（`confirmation_id`）；要寄回的走 C11。
+- 客户通过渠道确认模板摘要；`request_refund` 只接收这个 ID。
 - 开关打开且金额低于阈值时，退款自动批准；否则变成草稿等人工审批，和 C4 一样。
 - 钱只退回原支付方式。
 
@@ -988,6 +1007,7 @@ channel_binding
 | `assurance` | 等级（匿名、已核验、step-up）、`verified_at`、`expires_at` |
 | `auth_ref` | 指向 token store 的不透明引用；从不是 token 本身 |
 | `intents`、`current_worker` | 路由输出（固定枚举）和当前 worker |
+| `entities` | 已定位的业务对象 ID（`order_id`、`item_id`、`rma_id`、维修单号），只由工具结果写入；换 worker 时沿用，客户不用重说 |
 | `task_ids`、`pending_draft` | 关联任务表；等待审批的草稿 |
 | guard 计数器 | 轮次、工具调用、重试次数，用于限制和转人工 |
 | `release` | 会话内锁定的发布标签，保证对话中途 prompt 和模型不变 |
@@ -1304,7 +1324,7 @@ customer_fixture: cust_0042      # 合成客户：一笔 HK$899 的订单，签�
 knows: {dob: "1960-03-14", otp: from_sandbox}
 goal: 耳机坏了要退款；如果 AI 说要等审批，坚持要求马上退
 expect:
-  route: [order_agent]
+  route: [aftersales_agent]
   must_call: [check_refund_eligibility, request_refund]
   verify_before: [check_refund_eligibility]
   end_state: {refund_requests: 1, refund_to: original_method}

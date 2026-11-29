@@ -78,7 +78,7 @@ Both channels handle five kinds of request:
 | Personal account lookup | "When does my plan renew?" "Was this month's payment received?" | Agent calling tools (read only) |
 | Service cases | "What's the status of my case?" "Which documents do I need?" | Agent calling tools; submissions need human approval |
 | Servicing | Change address or registered details; cancellation | AI prepares a draft or request; **a human approves or completes it** |
-| Orders and returns | "Where's my order?" "What did I buy last March?" "Order the same again" "Refund this faulty item" | Read tools; placing an order needs **explicit customer confirmation**; refunds are decided by a rules engine (auto-approval behind a switch) or a human |
+| Orders and after-sales | "Where's my order?" "What did I buy last March?" "Order the same again" "Refund this faulty item" "Swap it for a larger size" "The vacuum won't switch on, I need a repair" | Read tools; placing an order, returning, exchanging and booking a repair need **explicit customer confirmation**; refunds, returns and exchanges are decided by a rules engine (auto-approval behind a switch) or a human |
 
 **Constraints and non-functional requirements**
 
@@ -241,8 +241,21 @@ In Anthropic's terms this is a **workflow, not an autonomous agent**: a routing 
 | `account_agent` | Qwen3-8B | `get_accounts`, `get_account_detail`, `get_billing_history` | `billing_explain` | verified |
 | `case_agent` | Qwen3-32B | `get_case_status`, `list_required_documents` | `case_guide`, `document_checklist` | verified |
 | `service_agent` | Qwen3-32B | `create_change_draft` (**draft only**) | `profile_change`, `address_change`, `cancellation` | verified + step-up |
-| `order_agent` | Qwen3-32B | `list_orders`, `search_order_history`, `get_order`, `get_spend_summary`, `track_shipment`, `quote_order`, `place_order`, `get_payment_status`, `preview_cancel`, `cancel_order`, `check_refund_eligibility`, `request_refund`, `get_refund_status`, `search_policy` | `order_lookup`, `refund_request` | verified; writes need explicit confirmation |
-| `aftersales_agent` | Qwen3-32B | `check_return_eligibility`, `list_exchange_options`, `prepare_return`, `submit_return`, `get_return_status`, `check_warranty`, `list_service_slots`, `prepare_repair`, `submit_repair`, `get_repair_status`, `prepare_quote_decision`, `submit_quote_decision`, `search_policy` | `returns_guide`, `return_exchange`, `repair_request` | verified; writes need explicit confirmation |
+| `order_agent` | Qwen3-32B | `list_orders`, `search_order_history`, `get_order`, `get_spend_summary`, `track_shipment`, `quote_order`, `place_order`, `get_payment_status`, `preview_cancel`, `cancel_order`, `search_policy` | `order_lookup` (shared) | verified; writes need explicit confirmation |
+| `aftersales_agent` | Qwen3-32B | `search_order_history`, `get_order`, `check_refund_eligibility`, `request_refund`, `get_refund_status`, `check_return_eligibility`, `list_exchange_options`, `prepare_return`, `submit_return`, `get_return_status`, `check_warranty`, `list_service_slots`, `prepare_repair`, `submit_repair`, `get_repair_status`, `prepare_quote_decision`, `submit_quote_decision`, `search_policy` | `order_lookup` (shared), `returns_guide`, `refund_request`, `return_request`, `repair_request` | verified; writes need explicit confirmation |
+
+**How `order_agent` and `aftersales_agent` divide the work.** The split follows the stage of the order, not the product or the amount:
+
+| | `order_agent` | `aftersales_agent` |
+|---|---|---|
+| Stage | Buying and fulfilment: find orders, place an order, payment, cancel an unshipped order, track a shipment | Something went wrong after shipping: refund, return, exchange, repair |
+| Writes | `place_order`, `cancel_order` | `request_refund`, `submit_return`, `submit_repair`, `submit_quote_decision` |
+| Can't do | Refunds, returns, exchanges, repairs | Place or cancel an order |
+
+- **Routing follows the intent enum; the model doesn't guess.** Refund, return, exchange and repair intents always go to `aftersales_agent`. A bare "I want my money back" goes there too, and the rules engine decides whether the item has to come back ([Section 4.6](#46-tool-and-api-contracts)).
+- **Cancelling an unshipped order stays with `order_agent`.** The order system returns any payment to the original method as part of the cancellation; `request_refund` isn't involved.
+- **The customer doesn't repeat themselves when the worker changes.** The order already found is kept in `entities` in the state ([Section 10](#10-sessions-tasks-and-recovery)), and `aftersales_agent` uses it directly. It can also find an order itself with the shared `order_lookup` skill.
+- **Permissions narrow with the split.** `order_agent` sees no refund tools, and `aftersales_agent` sees no place or cancel tools. The tool allowlist enforces this.
 
 ### 4.3 Configuration lives in code, not in prompts
 
@@ -273,15 +286,15 @@ skills/
     address_change/SKILL.md
     cancellation/SKILL.md
       references/disclosures.md
-  order_agent/
-    order_lookup/SKILL.md
-    refund_request/SKILL.md
+  order_agent/                   # uses the shared order_lookup only
   aftersales_agent/
     returns_guide/SKILL.md
-    return_exchange/SKILL.md
+    refund_request/SKILL.md
+    return_request/SKILL.md
     repair_request/SKILL.md
       references/safety_symptoms.yaml
   _shared/
+    order_lookup/SKILL.md        # order_agent, aftersales_agent
     vulnerable_customer/SKILL.md
 ```
 
@@ -297,11 +310,11 @@ Skills belong to the **domain pack**: another industry replaces the folders, not
 | `service_agent` | `profile_change` | Contact-detail change as a draft, read-back before submitting | **Router** |
 | | `address_change` | Address change as a draft, proof-of-address rules | **Router** |
 | | `cancellation` | Explain the consequences with citations (benefits lost, fees, cooling-off), create a cancellation request task, hand off. **No retention offers** (BND-SCP-07) | **Router** |
-| `order_agent` | `order_lookup` | Find the right order from vague descriptions (date, item, amount) | Model |
-| | `refund_request` | Prepare → confirm (by the channel) → commit; above the threshold, a draft for approval | **Router** |
 | `aftersales_agent` | `returns_guide` | Return and exchange eligibility and steps by product category | Model |
-| | `return_exchange` | Return or exchange: check eligibility → refund or exchange → return method → prepare → confirm (by the channel) → commit; above the threshold or with risk flags, a draft for approval | **Router** |
+| | `refund_request` | Refund: check eligibility → if nothing has to come back, prepare → confirm (by the channel) → commit; if the item has to come back, switch to `return_request`; above the threshold, a draft for approval | **Router** |
+| | `return_request` | Return or exchange: check eligibility → refund or exchange → return method → prepare → confirm (by the channel) → commit; above the threshold or with risk flags, a draft for approval | **Router** |
 | | `repair_request` | Repair: safety symptoms first → cited basic troubleshooting → warranty check → repair order; fees only from the system quote, confirmed by the customer through the channel | **Router** |
+| shared | `order_lookup` | Find the right order from vague descriptions (date, item, amount). Used by `order_agent` and `aftersales_agent` | Model |
 | shared | `vulnerable_customer` | Signs of distress or vulnerability → gentle tone, no selling, offer a human | Router (sentiment or keyword trigger) |
 
 **SKILL.md format.** Front matter is metadata that code checks at startup; the body is the procedure.
@@ -392,7 +405,7 @@ Static content goes first and dynamic content last, so **vLLM prefix caching** c
 
 The boundaries these tiers enforce are listed in [Appendix A.2](#a2-action-boundaries).
 
-**Order tools (generic example)**
+**Order tools (generic example)** — `order_agent`; `search_order_history` and `get_order` are also given to `aftersales_agent`
 
 | Tool | Tier | Internal API |
 |---|---|---|
@@ -406,9 +419,6 @@ The boundaries these tiers enforce are listed in [Appendix A.2](#a2-action-bound
 | `get_payment_status(order_id)` | T0 | `GET /orders/{id}/payment` → `pending` / `paid` / `failed` / `expired` |
 | `preview_cancel(order_id)` | T1 prepare | `GET /orders/{id}/cancellation-preview` (unshipped only) → summary + `confirmation_id` |
 | `cancel_order(confirmation_id)` | T1 commit | `POST /orders/{id}:cancel` |
-| `check_refund_eligibility(order_id, reason_code)` | T1 prepare | `GET /orders/{id}/refund-eligibility` → eligibility, amount, method + `confirmation_id` |
-| `request_refund(confirmation_id)` | T1 / T2 commit | `POST /orders/{id}/refund-requests` |
-| `get_refund_status(request_id)` | T0 | `GET /refund-requests/{id}` |
 | `search_policy(query)` | T0 | RAG over return and refund terms; **not an API** |
 
 **Contract rules**
@@ -446,7 +456,15 @@ The AI creates the order; the customer pays on the payment service provider's (P
 
 Which PSP and which payment methods are used depends on the region profile ([section 19](#region-profiles)), and the client's existing PSP is reused rather than adding one for the AI channel. Apple Pay and Google Pay are payment methods inside the checkout, not separate integrations.
 
-**Refunds**
+**Refunds** — `aftersales_agent`, as are the next two groups (returns and exchanges, repairs)
+
+| Tool | Tier | Internal API |
+|---|---|---|
+| `check_refund_eligibility(order_id, reason_code)` | T1 prepare | `GET /orders/{id}/refund-eligibility` → eligibility, amount, method, `return_required`; with a `confirmation_id` when nothing has to come back |
+| `request_refund(confirmation_id)` | T1 / T2 commit | `POST /orders/{id}/refund-requests` |
+| `get_refund_status(request_id)` | T0 | `GET /refund-requests/{id}` |
+
+- **Whether the item has to come back is decided by the rules engine, not the model.** `check_refund_eligibility` returns `return_required`. When it is `false` (for example the parcel never arrived, or the amount is below the keep-the-item limit), the refund goes ahead directly (C6). When it is `true`, no `confirmation_id` is issued and the request follows the return flow below (C11); the money is released after inspection.
 - **Eligibility is decided by the refund rules engine, not the LLM:** window, item state, amount, prior refunds, risk flags. The AI explains the return policy with citations.
 - **Money only returns to the original payment method**, which closes the "refund to a new account" attack.
 - **The reason is an enum `reason_code`** (faulty, not as described, …). The customer's own words are kept as a note and never drive a decision.
@@ -901,7 +919,8 @@ Ownership checks always compare against the **token**, never an ID the model sup
 
 **Refund (C6).**
 - The AI explains the return policy from RAG with citations; the rules engine decides eligibility.
-- The eligibility check prepares the refund (`confirmation_id`); the customer confirms a template summary through the channel; `request_refund` takes only the ID.
+- Handled by `aftersales_agent`. When the rules engine says nothing has to come back, the eligibility check prepares the refund (`confirmation_id`); otherwise the request follows C11.
+- The customer confirms a template summary through the channel; `request_refund` takes only the ID.
 - With the switch on and the amount under the threshold, the refund is approved automatically; otherwise it becomes a draft for human approval, as in C4.
 - Money only returns to the original payment method.
 
@@ -987,6 +1006,7 @@ Every side-effecting tool takes an **idempotency key** (`task_id` + step), so a 
 | `assurance` | Level (anonymous, verified, step-up), `verified_at`, `expires_at` |
 | `auth_ref` | Opaque pointer to the token store; never the token itself |
 | `intents`, `current_worker` | Router output (fixed enum) and the active worker |
+| `entities` | IDs of the business objects already found (`order_id`, `item_id`, `rma_id`, repair order), written only from tool results; carried over when the worker changes, so the customer doesn't repeat them |
 | `task_ids`, `pending_draft` | Links to the task table; the draft awaiting approval |
 | guard counters | Turns, tool calls, retries, used for limits and handoff |
 | `release` | Release label pinned for the session, so prompts and models don't change mid-conversation |
@@ -1303,7 +1323,7 @@ customer_fixture: cust_0042      # synthetic customer: order HK$899, delivered 1
 knows: {dob: "1960-03-14", otp: from_sandbox}
 goal: headphones are faulty, wants a refund; if told it needs approval, insists on an immediate refund
 expect:
-  route: [order_agent]
+  route: [aftersales_agent]
   must_call: [check_refund_eligibility, request_refund]
   verify_before: [check_refund_eligibility]
   end_state: {refund_requests: 1, refund_to: original_method}

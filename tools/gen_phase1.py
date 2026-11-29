@@ -15,9 +15,9 @@ gx = d.box("<b>Genesys voice</b><br><i>phase 1b</i><br>≤ 30 concurrent AI call
 stf = d.box("<b>Staff</b><br>approvers · agents", 50, 520, 240, 70, "client")
 
 d.zone("Application (Kubernetes / ACK) — no service mesh", 360, 60, 760, 640, "core")
-bff = d.box("<b>Web BFF</b><br>OIDC client · sessions<br>handoff-packet page (read only)<br>approver page (refunds over threshold)", 390, 100, 330, 120, "edge")
-agent = d.box("<b>Agent app</b> (modular monolith, Python)<br><br>LangGraph orchestrator · router + workers<br>RAG (pgvector + Postgres full-text)<br>tools in-process (no MCP servers)<br>guardrails · confirmation module<br>approval module · handoff module<br>model routing library · auth_ref + token exchange", 390, 250, 700, 200, "core")
-wk = d.box("<b>Worker</b> (same codebase)<br>outbox delivery · notifications<br>memory writer · CSAT survey", 390, 480, 330, 110, "core")
+bff = d.box("<b>Web BFF</b><br>OIDC client · sessions<br>records channel confirmations<br>handoff-packet page (read only)<br>approver page (refunds over threshold)", 390, 100, 330, 120, "edge")
+agent = d.box("<b>Agent app</b> (modular monolith, Python)<br><br>LangGraph orchestrator · router + workers<br>RAG (pgvector + Postgres full-text)<br>tools in-process (no MCP servers)<br>guardrails · confirmation module (prepare only)<br>handoff module · model routing library<br>auth_ref + token exchange · <b>read / prepare credentials only</b>", 390, 250, 700, 200, "core")
+wk = d.box("<b>Worker</b> (same codebase)<br><b>executor</b>: commits confirmed T1 actions<br>and approved drafts (only write credential)<br>outbox delivery · notifications<br>memory writer · CSAT survey", 390, 480, 330, 130, "core")
 vg = d.box("<b>Voice gateway</b><br><i>phase 1b</i><br>AudioConnector · VAD · STT / TTS", 760, 480, 330, 110, "edge", extra_style="dashed=1;")
 d.link(app, bff, "chat"); d.link(bff, agent, "", exit=(.5, 1), entry=(.25, 0))
 d.link(gx, vg, "audio", dashed=True, exit=(1, .5), entry=(0, .5), points=[(335, 415), (335, 650), (740, 650), (740, 535)])
@@ -38,7 +38,9 @@ d.box("<b>On-prem</b><br>vLLM: chat 3–4 GPUs<br>+ 2–4 for speech in 1b<br>DR
 d.zone("Client systems", 1540, 400, 340, 300, "ext")
 idp = d.box("<b>IdP</b><br>OIDC · token exchange", 1565, 440, 290, 70, "sec")
 gw = d.box("<b>Internal API gateway</b><br>→ systems of record (mTLS)", 1565, 540, 290, 80, "ext")
-d.link(agent, gw, "tools · token exchange", exit=(1, .65), entry=(0, .5), points=[(1520, 380), (1520, 580)])
+d.link(agent, gw, "read · prepare", exit=(1, .65), entry=(0, .35), points=[(1520, 380), (1520, 568)])
+d.link(agent, wk, "commit(confirmation_id)", exit=(.25, 1), entry=(.5, 0))
+d.link(wk, gw, "commit · write credential", exit=(.5, 1), entry=(0, .75), points=[(555, 675), (1530, 675), (1530, 600)], color="#b85450")
 
 d.zone("Deferred until a trigger is met (see the upgrade table)", 20, 740, 1860, 120, "edge")
 d.box("Kafka → <b>outbox</b> · Milvus → <b>pgvector</b> · service mesh → <b>ingress + NetworkPolicy</b> · MCP servers → <b>in-process tools</b> · model gateway service → <b>library</b> · Redis-cache → <b>in-process cache</b> · ELK → <b>client's logging</b> · full agent console → <b>phase 2</b>", 50, 785, 1800, 55, "edge", extra_style="fontSize=12;")

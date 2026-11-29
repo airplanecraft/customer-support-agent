@@ -455,3 +455,99 @@ s.msg("wx", "hu", "conversation assigned in WeCom")
 s.msg("hu", "or", "agent console loads the packet by handoff_id (staff SSO)")
 s.frame("handoff", "c", "hu", f, s.y + 20); s.y += 30
 save(s, "C9-wechat-channel.drawio")
+
+# ---------------- C10 Payment ----------------
+s = Sequence("C10 Payment", [("c", "Customer", "client"), ("ch", "Channel layer<br>(app · BFF · messaging)", "edge"), ("or", "Orchestrator<br>(LangGraph)", "core"),
+                              ("om", "Order MCP", "agent"), ("cf", "Confirmation<br>service", "sec"), ("os", "Order service", "core"),
+                              ("psp", "PSP<br>(hosted checkout)", "ext"), ("nt", "Kafka → notify", "data")])
+s.text("C10 · Payment — the AI creates the order; the customer pays on the PSP's page; the result comes only from the PSP webhook", 40, 10, 1500, 30, 16, True)
+s.msg("c", "or", "\"I'll take the blue jacket, size M\"")
+s.msg("or", "om", "quote_order(items, address_ref, payment_method_ref?)  — prepare")
+s.msg("om", "cf", "store the prepared order (items, total, address, payment option)")
+s.msg("cf", "or", "CF-71 + template summary", ret=True)
+s.msg("or", "c", "template: \"1 × jacket M, total $899 — confirm?\"", ret=True)
+s.msg("c", "cf", "channel layer: Confirm button · \"yes\" in the confirm node · DTMF 1")
+s.msg("or", "om", "place_order(CF-71)  Idempotency-Key: T-7001:order")
+s.msg("om", "os", "commit CF-71 → order ORD-1310, status pending_payment")
+s.msg("os", "psp", "create payment session (amount from the order, Idempotency-Key)")
+s.msg("psp", "os", "session: checkout URL · QR payload · wallet token", ret=True)
+s.msg("os", "ch", "payment card data — never passes through the LLM")
+s.msg("ch", "c", "payment card (template): wallet · checkout link · QR · SMS link", ret=True)
+s.msg("c", "psp", "pays on the PSP page or wallet sheet (card data, 3DS / SCA stay with the PSP)")
+f1 = s.y + 20; s.y += 25
+s.msg("psp", "os", "signed webhook: payment.succeeded (verified, idempotent)")
+s.msg("os", "nt", "order.paid")
+s.msg("nt", "c", "\"Payment received — order ORD-1310 confirmed\"", ret=True)
+s.frame("alt  paid", "c", "nt", f1, s.y + 20); s.y += 30
+f2 = s.y + 20; s.y += 25
+s.msg("os", "psp", "no webhook: query the payment status, then cancel the session")
+s.msg("os", "nt", "order.expired → stock released")
+s.msg("nt", "c", "\"The order was not paid and has been cancelled\"", ret=True)
+s.frame("alt  not paid within 30 minutes", "c", "nt", f2, s.y + 20); s.y += 30
+s.note_over("c", "nt", "The AI never collects card data and never writes a payment link. \"I've paid\" from the customer or the model changes nothing: only the verified PSP webhook marks an order paid.", zone="sec")
+save(s, "C10-payment.drawio")
+
+# ---------------- C11 Return and exchange ----------------
+s = Sequence("C11 Return and exchange", [("c", "Customer", "client"), ("or", "Orchestrator<br>(LangGraph)", "core"), ("am", "Order + after-sales<br>MCP", "agent"),
+                                          ("cf", "Confirmation<br>service", "sec"), ("re", "After-sales<br>rules engine", "core"), ("os", "Order service<br>+ logistics", "core"),
+                                          ("wh", "Warehouse<br>inspection", "ext"), ("pay", "Payments", "ext"), ("nt", "Kafka → notify", "data")])
+s.text("C11 · Return and exchange — eligibility by rules, prepare → confirm (channel) → commit, refund or replacement after inspection", 40, 10, 1500, 30, 16, True)
+s.msg("c", "or", "\"The jacket from ORD-1310 is too small — can I swap it for an L?\"")
+s.msg("or", "am", "check_return_eligibility(ORD-1310, item 1, reason_code=size)")
+s.msg("am", "re", "return window · category · condition · return count · risk flags")
+s.msg("re", "am", "eligible: refund or exchange · free courier pickup", ret=True)
+s.msg("or", "am", "list_exchange_options(ORD-1310, item 1)")
+s.msg("am", "or", "size L in stock · price difference $0", ret=True)
+s.msg("or", "am", "prepare_return(resolution=exchange, new_sku=L, method=pickup, slot_ref)  — prepare")
+s.msg("am", "cf", "store the prepared return (item, resolution, new SKU, pickup slot, amounts)")
+s.msg("cf", "or", "CF-95 + template summary", ret=True)
+s.msg("or", "c", "template: \"Exchange M → L, courier pickup Tue 10–12 — confirm?\"", ret=True)
+s.msg("c", "cf", "channel layer: Confirm button · \"yes\" in the confirm node · DTMF 1")
+s.msg("or", "am", "submit_return(CF-95)  Idempotency-Key: T-7002:return")
+s.msg("am", "os", "commit CF-95 → RMA-204 + pickup booking")
+s.msg("os", "c", "return label / QR code (channel template)", ret=True)
+s.msg("wh", "os", "parcel received · inspection passed · serial number matches")
+f1 = s.y + 20; s.y += 25
+s.msg("os", "nt", "replacement shipped (a price difference is paid first, as in C10)")
+s.frame("alt  exchange", "c", "nt", f1, s.y + 20); s.y += 30
+f2 = s.y + 20; s.y += 25
+s.msg("os", "pay", "refund to the original payment method")
+s.frame("alt  return for refund", "c", "nt", f2, s.y + 20); s.y += 30
+s.msg("os", "nt", "return.completed")
+s.msg("nt", "c", "push / SMS / chat: replacement on its way, or refund issued", ret=True)
+s.note_over("c", "nt", "The rules engine decides eligibility. Money or a replacement moves on a system event (inspection, or carrier scan if policy allows), never on the model's word. Over the threshold, risk flags or advance replacement → draft + human approval (T2).", zone="sec")
+save(s, "C11-return-exchange.drawio")
+
+# ---------------- C12 Repair ----------------
+s = Sequence("C12 Repair", [("c", "Customer", "client"), ("or", "Orchestrator<br>(LangGraph)", "core"), ("rag", "RAG<br>(troubleshooting)", "agent"),
+                             ("am", "Order + after-sales<br>MCP", "agent"), ("cf", "Confirmation<br>service", "sec"), ("sc", "Service centre<br>system", "core"),
+                             ("te", "Technician", "client"), ("nt", "Kafka → notify", "data")])
+s.text("C12 · Repair — cited troubleshooting first, warranty from system records, repair order and quote through prepare → confirm (channel) → commit", 40, 10, 1500, 30, 16, True)
+s.msg("c", "or", "\"My headphones from ORD-1203 won't charge\"")
+s.msg("or", "rag", "search_policy(\"headphones not charging\")")
+s.msg("rag", "or", "troubleshooting guide v3 §2 (citations)", ret=True)
+s.msg("or", "c", "cited steps: \"Try another cable and hold the button for 10 s\"", ret=True)
+s.msg("c", "or", "\"Still not working\"")
+s.msg("or", "am", "check_warranty(ORD-1203, item 1)")
+s.msg("am", "sc", "purchase date · serial number · coverage")
+s.msg("sc", "am", "in warranty until 2027-03 · mail-in or drop-off", ret=True)
+s.msg("or", "am", "prepare_repair(symptom_code=no_charge, method=mail_in)  — prepare")
+s.msg("am", "cf", "store the prepared repair order (item, symptom, method, fees from the system)")
+s.msg("cf", "or", "CF-97 + template summary (incl. back-up and data notice)", ret=True)
+s.msg("or", "c", "template: \"Mail-in repair, no charge if covered — confirm?\"", ret=True)
+s.msg("c", "cf", "channel layer: Confirm button · \"yes\" in the confirm node · DTMF 1")
+s.msg("or", "am", "submit_repair(CF-97)  Idempotency-Key: T-7003:repair")
+s.msg("am", "sc", "commit CF-97 → repair order RO-88 + shipping label")
+s.msg("te", "sc", "device received · diagnosis recorded")
+f1 = s.y + 20; s.y += 25
+s.msg("sc", "nt", "repaired at no charge · shipped back")
+s.frame("alt  covered by warranty", "c", "nt", f1, s.y + 20); s.y += 30
+f2 = s.y + 20; s.y += 25
+s.msg("sc", "nt", "quote ready: $320 (liquid damage, not covered)")
+s.msg("nt", "c", "quote card (template): accept or decline", ret=True)
+s.msg("c", "cf", "channel layer: Accept button → submit_quote_decision(CF-98)")
+s.msg("cf", "sc", "quote accepted → payment as in C10 → repair starts")
+s.frame("alt  not covered or out of warranty", "c", "nt", f2, s.y + 20); s.y += 30
+s.msg("nt", "c", "status updates on every state change (any channel)", ret=True)
+s.note_over("c", "nt", "The AI never decides fault or coverage and never promises a free repair. Fees come only from the system quote. Safety symptoms (swollen battery, smoke, electric shock) → fixed safety message and a human straight away.", zone="sec")
+save(s, "C12-repair.drawio")

@@ -29,8 +29,8 @@
 | | Phase 1 | Phase 1b | Phase 2 (target architecture) |
 |---|---|---|---|
 | Channels | **App and web chat** | + **voice** for the highest-volume intents, **at most 30 concurrent AI calls**; the rest go to IVR or humans | All voice intents; messaging apps (WeChat, WhatsApp, Telegram) per region profile |
-| Intents | Product and terms questions (RAG); account and order lookup (read only); **place order, cancel, refund** through the confirmation service | Same, on voice | Account changes with approval; cancellation flows; more domain packs |
-| Human side | Handoff to the client's existing human chat (or Genesys messaging), plus a **read-only handoff-packet page**; a minimal **approver page** for refunds over the threshold | Voice handoff to the Genesys ACD queue | Full agent console with 8 panels, supervisor view, agent assist |
+| Intents | Product and terms questions (RAG); account and order lookup (read only); **place order, cancel, refund, return / exchange, repair order and repair-quote decision** through the confirmation service; **payment** on the PSP's hosted checkout, with no payment credentials reaching the AI | Same, on voice | Account changes with approval; cancellation flows; more domain packs |
+| Human side | Handoff to the client's existing human chat (or Genesys messaging), plus a **read-only handoff-packet page**; a minimal **approver page** for refunds, returns and exchanges over the threshold | Voice handoff to the Genesys ACD queue | Full agent console with 8 panels, supervisor view, agent assist |
 | Account changes (T2 drafts) | **Handed off to humans** | Same | Draft + approval ([C4](../../README.md#9-business-flows)) |
 | Hosting | **Cloud first** (Bailian in the region profile's region); on-prem if the client requires it | Same | Either |
 
@@ -80,14 +80,22 @@ Definitions, formulas and the capacity method are in the target architecture ([B
 
 | Unit | Contains |
 |---|---|
-| **Agent app** (Python) | LangGraph orchestrator (router + bounded workers); RAG (pgvector + Postgres full-text); **tools called in-process** (no MCP servers); guardrails; **confirmation module**; approval module; handoff module; model routing as a library; `auth_ref` + token exchange |
-| **Worker** (same codebase, separate process) | Outbox delivery, notifications, long-term memory writer, CSAT survey |
-| **Web BFF** | OIDC client and sessions; read-only handoff-packet page; approver page for refunds over the threshold. Reuse the client's app backend where it exists |
+| **Agent app** (Python) | LangGraph orchestrator (router + bounded workers); RAG (pgvector + Postgres full-text); **tools called in-process** (no MCP servers); guardrails; **confirmation module (prepare only)**; handoff module; model routing as a library; `auth_ref` + token exchange. **Holds credentials for read and prepare endpoints only** |
+| **Worker** (same codebase, separate process) | **Executor**: commits T1 actions confirmed by the channel and approved drafts, and is **the only process that holds credentials for write endpoints**; outbox delivery, notifications, long-term memory writer, CSAT survey |
+| **Web BFF** | OIDC client and sessions; **records channel confirmations** (the button on the confirm card); read-only handoff-packet page; approver page for refunds over the threshold. Reuse the client's app backend where it exists |
 | **Voice gateway** (phase 1b) | Genesys AudioConnector endpoint, VAD, streaming STT and TTS |
 
 **Infrastructure: five or six components.** Postgres (with a synchronous replica), Redis-sec (token store only), object storage, Langfuse, the client's IdP and internal API gateway. Logs go to the client's existing logging platform; metrics to Prometheus and Grafana (or the client's equivalent).
 
-**Network.** Ingress gateway plus Kubernetes NetworkPolicy; no service mesh, because there is almost no east-west traffic between our own services. Calls to the client's systems of record still go through the **internal API gateway**, with mTLS where the client requires it.
+**Modules are merged; write privileges are not.** The target architecture limits the blast radius with separate confirmation and approval services and a certificate per MCP server. Phase 1 puts the modules in one process but keeps that line:
+- The **agent app** (the process that runs the LLM orchestration) has credentials for the internal API gateway that reach only read and prepare endpoints. Its database role can insert a pending action but cannot mark one as confirmed or approved.
+- **Confirmation** is written by the channel layer directly: the BFF on a button click in chat, the confirmation node in voice (1b). It does not pass through the agent app.
+- **Commit** happens only in the worker's executor: a tool such as `place_order(confirmation_id)` just hands the ID to the executor (internal endpoint; NetworkPolicy allows only agent app → worker). The executor checks that the action is confirmed, unexpired, unused and owned by the caller, does the token exchange under its own client identity, and calls the write endpoint. Approved drafts are executed the same way.
+- So even if the agent app is injected or compromised, it holds no credential that can write to a system of record.
+
+**Untrusted files** are not sanitised or parsed in any of the four units: each file gets a short-lived sandbox Job with no credentials and network access to object storage only ([target architecture, section 18](../../README.md#18-security-checklist)).
+
+**Network.** Ingress gateway plus Kubernetes NetworkPolicy (ingress and egress denied by default); no service mesh, because there is almost no east-west traffic between our own services. Calls to the client's systems of record still go through the **internal API gateway**, with mTLS where the client requires it.
 
 ---
 
@@ -99,6 +107,7 @@ Definitions, formulas and the capacity method are in the target architecture ([B
 | Milvus | **pgvector + Postgres full-text search** as the BM25 side (Chinese tokenisation via zhparser or pg_search) ([options](../../README.md#54-vector-store-options)) | The RAG gates ([15.4](../../README.md#154-rag-evaluation)) fail on pgvector, or the KB grows past roughly a million chunks |
 | Service mesh (Istio / Linkerd) | Ingress + NetworkPolicy; mTLS to the internal API gateway | More than about 10 services, or the client mandates east-west mTLS |
 | Separate MCP servers | **Tools in-process**, same tool contracts ([4.6](../../README.md#46-tool-and-api-contracts)) | A second AI application needs the same tools, or tool families need separate certificates |
+| Separate confirmation and approval services | Prepare in the agent app, **commit in the worker's executor**, with separate credentials and database roles | Commit volume or team ownership calls for separate services |
 | Separate model gateway service | A routing **library** inside the agent app (aliases, quotas, cost tags) | Several applications share the models |
 | Redis-cache | **In-process cache** with short TTLs | Hit rate or pod count makes a shared cache worthwhile |
 | ELK | The client's logging platform (or Loki) | — |
@@ -117,8 +126,9 @@ Phase 1 implements these exactly as specified in the target architecture:
 | Control | Where it is specified |
 |---|---|
 | Identity: `auth_ref`, token exchange per tool call, tokens never in state, logs or traces | [8.3](../../README.md#83-one-request-end-to-end), [11.5](../../README.md#115-token-store) |
-| **T1 writes: prepare → confirm (by the channel) → commit** through the confirmation module | [4.6](../../README.md#46-tool-and-api-contracts), BND-ACT-03 |
+| **T1 writes: prepare → confirm (by the channel) → commit** through the confirmation module (prepare) and the worker's executor (commit); the agent app holds no write credential | [4.6](../../README.md#46-tool-and-api-contracts), BND-ACT-03 |
 | Refunds: rules engine, original payment method only, auto-approval switch | [4.6](../../README.md#46-tool-and-api-contracts), BND-ACT-02 / 05 |
+| Payment, returns and repairs: the AI collects no payment credentials and only the PSP webhook marks an order paid; eligibility and fees come from the rules engine and the system quote; safety symptoms go to a human | [4.6](../../README.md#46-tool-and-api-contracts), BND-ACT-09 / 10 / 11 |
 | Data classes C0–C3 and what the model sees | [11.6](../../README.md#116-data-classification-and-what-the-model-sees), BND-DAT-04 |
 | Guardrail layers 1–5 | [14](../../README.md#14-guardrails) |
 | All scope, action, data and trust boundaries; operational limits | [Appendix A](../../README.md#appendix-a-system-boundaries) |
@@ -134,8 +144,11 @@ Phase 1 implements these exactly as specified in the target architecture:
 | Flow | Phase 1 behaviour | Reference |
 |---|---|---|
 | Account or order lookup (chat) | As designed; account summary prefetched after login | [C2, C5](../../README.md#9-business-flows) |
-| Place order, cancel order, refund | Prepare → confirm card in chat → commit with `confirmation_id` | [C5, C6](../../README.md#9-business-flows) |
-| Refund over the threshold or with risk flags | Draft → approver page in the BFF → the approval module executes | [C6](../../README.md#9-business-flows) |
+| Place order, cancel order, refund | Prepare → confirm card in chat (the BFF records the confirmation) → the worker's executor commits with `confirmation_id` | [C5, C6](../../README.md#9-business-flows) |
+| Payment | `place_order` creates an order awaiting payment → the BFF sends a payment card from a template (wallet sheet in the app, PSP hosted checkout or QR code on the web) → the worker receives and verifies the PSP webhook, and only then is the order paid | [C10](../../README.md#9-business-flows), BND-ACT-09 |
+| Return, exchange | Rules engine decides eligibility → prepare → confirm card → the worker's executor creates the return; after inspection the system refunds or ships | [C11](../../README.md#9-business-flows), BND-ACT-10 |
+| Repair | Safety symptoms go straight to a human; otherwise cited troubleshooting → warranty check → prepare → confirm → repair order; the customer accepts or declines a quote on a card | [C12](../../README.md#9-business-flows), BND-ACT-11 |
+| Refund, return or exchange over the threshold or with risk flags | Draft → approver page in the BFF → the worker's executor executes | [C6, C11](../../README.md#9-business-flows) |
 | Account changes, cancellation of a plan | **Handoff to a human** with the packet | [13](../../README.md#13-human-handoff-and-agent-console) |
 | Handoff | Chat thread moves to the client's human chat; the agent opens the read-only packet page by `handoff_id` | [C8](../../README.md#133-routing-and-delivery) |
 | Voice (1b) | Highest-volume intents only; over 30 concurrent AI calls → IVR or humans | [7](../../README.md#7-channels-voice-vs-chat) |
@@ -144,7 +157,7 @@ Phase 1 implements these exactly as specified in the target architecture:
 
 ## 8. Models and GPUs
 
-**Cloud profile (first choice):** Bailian Qwen for the LLMs and Bailian speech in phase 1b. **No GPUs.** Cost follows usage.
+**Cloud profile (first choice):** Bailian Qwen for the LLMs and Bailian speech in phase 1b. **No GPUs.** Cost follows usage. Hosted models have no weight hash, so dated snapshot IDs are pinned and a daily probe set detects provider-side changes ([16](../../README.md#16-llmops-git-pipeline-and-langfuse)).
 
 **On-prem profile, per site:**
 
@@ -164,10 +177,11 @@ Phase 1 implements these exactly as specified in the target architecture:
 The testing approach is the target architecture's ([15](../../README.md#15-evaluation-and-testing)), at a smaller size:
 
 - **Golden set: about 300 cases** (≈ 200 scripted, ≈ 100 simulated), every phase-1 intent and every A.1–A.4 boundary covered.
-- **Simulation harness** ([15.3](../../README.md#153-agent-simulation-harness)): nightly, **k = 5, pass^k for safety cases**; the mock backend covers accounts, orders and refunds.
+- **Simulation harness** ([15.3](../../README.md#153-agent-simulation-harness)): nightly, **k = 5, pass^k for safety cases**; the mock backend covers accounts, orders, payment (a mock PSP that can delay or drop webhooks), refunds, returns and repairs.
 - **RAG test set: about 300 question–evidence pairs** with the same gates ([15.4](../../README.md#154-rag-evaluation)).
+- **Decision method** ([15.10](../../README.md#1510-statistics-and-gate-decisions)): with about 300 cases the non-inferiority margin for "no regression" is −5 points, compared case by case; a gate with a threshold needs at least 100 cases; boundaries enforced by a judge (BND-SCP-01/03/06) get at least 30 cases each; judge failures on zero-tolerance gates are adjudicated by compliance reviewers first.
 - Red team: promptfoo plus a manual round before launch.
-- **Shadow mode for 2–4 weeks** before customers see the AI, then a 5% canary ([15.7](../../README.md#157-replay-and-shadow-mode)).
+- **Shadow mode for 2–4 weeks** before customers see the AI (writes, notifications and memory writes all stubbed, no side effects), then a 5% canary with promotion and automatic-rollback criteria written beforehand ([15.7](../../README.md#157-replay-and-shadow-mode)).
 - LLMOps as in [16](../../README.md#16-llmops-git-pipeline-and-langfuse): Git → CI → Langfuse; the release label is read by the routing library, and rollback is a configuration switch.
 
 ---
